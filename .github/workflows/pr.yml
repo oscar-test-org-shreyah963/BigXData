@@ -1,0 +1,200 @@
+name: PR Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Cache Electron binaries
+        uses: actions/cache@v4
+        with:
+          path: .cache/electron
+          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: electron-${{ runner.os }}-
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+
+  test-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm rebuild better-sqlite3
+      - run: npm run test:coverage
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-unit
+          path: coverage/
+
+  native-module-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Rebuild native modules for Node.js
+        run: npm rebuild better-sqlite3 --build-from-source
+      - name: Verify better-sqlite3 loads
+        run: node -e "const db = require('better-sqlite3')(':memory:'); db.exec('CREATE TABLE t(id INTEGER)'); db.prepare('INSERT INTO t VALUES(1)').run(); const r = db.prepare('SELECT * FROM t').get(); if(r.id !== 1) throw new Error('SQLite smoke test failed'); console.log('✅ better-sqlite3 smoke test passed');"
+
+  build:
+    needs: [lint, typecheck, test-unit, native-module-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Cache Electron binaries
+        uses: actions/cache@v4
+        with:
+          path: .cache/electron
+          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: electron-${{ runner.os }}-
+      - run: npm ci
+      - name: Build TypeScript
+        run: |
+          START=$(date +%s)
+          npm run build:ts
+          echo "⏱️ build:ts: $(($(date +%s) - START))s"
+      - name: Build Electron app
+        run: |
+          START=$(date +%s)
+          npx electron-builder --linux --x64 --dir
+          echo "⏱️ electron-builder: $(($(date +%s) - START))s"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-linux-x64
+          path: release/linux-unpacked/
+          retention-days: 7
+
+  test-e2e:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build:ts
+      - run: npx playwright test
+        env:
+          CI: true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+  test-bedrock-fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm rebuild better-sqlite3
+      - name: Run Bedrock provider fixture tests
+        run: npx vitest run tests/unit/agent/providers/bedrock.test.ts
+
+  test-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run MCP integration tests
+        run: npm run test:integration
+        timeout-minutes: 5
+
+  audit-and-size:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Security audit (critical + high)
+        run: npm audit --audit-level=high || true
+      - name: Build and track bundle size
+        run: |
+          npm run build:ts
+          npx electron-builder --linux --x64 --dir
+          SIZE=$(du -sm release/linux-unpacked/ | cut -f1)
+          echo "📦 Bundle size: ${SIZE}MB"
+          echo "BUNDLE_SIZE=${SIZE}" >> $GITHUB_ENV
+
+          # Compare with previous size if available
+          PREV_SIZE_FILE=".bundle-size"
+          if [ -f "$PREV_SIZE_FILE" ]; then
+            PREV=$(cat "$PREV_SIZE_FILE")
+            DIFF=$((SIZE - PREV))
+            PCT=$(( (DIFF * 100) / (PREV > 0 ? PREV : 1) ))
+            echo "📊 Previous: ${PREV}MB | Current: ${SIZE}MB | Delta: ${DIFF}MB (${PCT}%)"
+            if [ "$PCT" -gt 10 ]; then
+              echo "::error::Bundle size increased by ${PCT}% (>${PREV}MB → ${SIZE}MB). Threshold: 10%"
+              exit 1
+            fi
+          fi
+          echo "$SIZE" > "$PREV_SIZE_FILE"
+      - name: Comment bundle size on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `📦 Bundle size: **${process.env.BUNDLE_SIZE}MB** (Linux x64)`
+            })
